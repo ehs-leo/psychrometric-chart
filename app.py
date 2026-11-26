@@ -235,6 +235,238 @@ def draw_chart(db, rh, state, show_h=True, show_v=True, show_wb=True):
 
 
 # ============================================================
+# 完整版：ASHRAE 版面（斜座標）
+# 原理：ASHRAE 空氣線圖以「焓 h」與「濕度比 W」為斜交座標，
+# 等焓線為平行直線，乾球線則微呈扇形（以 25°C 為垂直基準）。
+# 此處以 h 與 W 換算出平面座標 x，再用 matplotlib 直角畫布繪製。
+# ============================================================
+SKEW_TREF = 25.0                                  # 此溫度的乾球線畫成垂直
+SKEW_C = (2501.0 + 1.805 * SKEW_TREF) / 1000.0    # 斜交係數
+
+
+def h_closed(T_c, w_g):
+    """焓封閉式（與 w_for_h 互逆，確保等焓線在斜座標上是直線）"""
+    return 1.006 * T_c + w_g / 1000.0 * (2501.0 + 1.805 * T_c)
+
+
+def skew_xy(T_c, w_g):
+    """(乾球溫度, 濕度比) → 斜座標平面 (x, y)；W=0 時 x 恰等於乾球溫度"""
+    T_c = np.asarray(T_c, dtype=float)
+    w_g = np.asarray(w_g, dtype=float)
+    return (h_closed(T_c, w_g) - SKEW_C * w_g) / 1.006, w_g
+
+
+def sat_T_for_h(h_kjkg: float) -> float:
+    """等焓線與飽和曲線的交點溫度（二分法）"""
+    lo, hi = T_MIN - 10.0, T_MAX
+    for _ in range(30):
+        mid = (lo + hi) / 2.0
+        if h_closed(mid, sat_w_g(round(mid, 2))) < h_kjkg:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2.0
+
+
+def w_for_wb(T_c, wb_c):
+    """等濕球線封閉式（ASHRAE 公式），避免 33 條線大量呼叫 CoolProp 造成卡頓"""
+    ws = sat_w_g(round(float(wb_c), 2)) / 1000.0
+    w = ((2501.0 - 2.326 * wb_c) * ws - 1.006 * (T_c - wb_c)) / (2501.0 + 1.86 * T_c - 4.186 * wb_c)
+    return w * 1000.0
+
+
+@st.cache_data
+def sat_curve_exact(t_top: float, step=0.1):
+    """飽和曲線（完整版用）：溫度不做四捨五入，直接以精確溫度計算。
+    sat_w_g_vec 會把溫度捨入到 0.1°C，取樣間隔 0.25 時造成 ±0.09 g/kg 鋸齒，
+    完整版線條較粗且無其他線遮蔽，鋸齒會被看成曲線扭曲。"""
+    Ts = np.append(np.arange(T_MIN, t_top, step), t_top)
+    Ws = np.array([HAPropsSI("W", "T", t + 273.15, "P", P_ATM, "R", 1.0) * 1000.0 for t in Ts])
+    return Ts, Ws
+
+
+def draw_chart_full(db, rh, state, show_h=True, show_v=True, show_wb=True):
+    fig, ax = plt.subplots(figsize=(10, 7.6), dpi=110)
+    # 先固定版面與座標範圍，後面計算文字旋轉角度、刻度尺外推長度才準確
+    fig.subplots_adjust(left=0.07, right=0.92, bottom=0.09, top=0.92)
+    ax.set_xlim(-9.0, 53.0)
+    ax.set_ylim(0.0, W_MAX)
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+    C_GRID, C_RH, C_H, C_WB, C_V, C_INK = "#b9b9b9", "#5f5e5a", "#c0620a", "#2980b9", "#7f77dd", "#222222"
+
+    def P(T, W, **kw):
+        x, y = skew_xy(T, W)
+        return ax.plot(x, y, **kw)
+
+    def angle_of(T1, W1, T2, W2):
+        """資料座標兩點 → 畫面上的角度（度），讓標籤沿線旋轉"""
+        p1 = ax.transData.transform(np.column_stack(skew_xy(T1, W1)))[0]
+        p2 = ax.transData.transform(np.column_stack(skew_xy(T2, W2)))[0]
+        return np.degrees(np.arctan2(p2[1] - p1[1], p2[0] - p1[0]))
+
+    T_top = dew_point_T(W_MAX)   # 飽和曲線碰到 W=30 上緣的溫度
+
+    # --- 背景格線：乾球每 1°C、濕度比每 1 g/kg，每 5 加粗（同原圖密度）---
+    for t in range(0, 51):
+        w_top = min(W_MAX, sat_w_g(float(t)))
+        P([t, t], [0, w_top], color=C_GRID, linewidth=0.8 if t % 5 == 0 else 0.3, zorder=0)
+    for wv in range(0, 31):
+        P([dew_point_T(float(wv)), 50], [wv, wv], color=C_GRID,
+          linewidth=0.8 if wv % 5 == 0 else 0.3, zorder=0)
+
+    # --- 外框：底邊、右邊（50°C 乾球線）、上緣、飽和曲線 ---
+    P([0, 50], [0, 0], color=C_INK, linewidth=1.2, zorder=3)
+    P([50, 50], [0, W_MAX], color=C_INK, linewidth=1.2, zorder=3)
+    P([T_top, 50], [W_MAX, W_MAX], color=C_INK, linewidth=1.2, zorder=3)
+    Ts_sat, Ws_sat = sat_curve_exact(round(T_top, 3))
+    P(Ts_sat, Ws_sat, color=C_INK, linewidth=1.8, zorder=3)
+    ax.text(*skew_xy(4.0, sat_w_g(4.0) + 3.2), "飽和溫度 °C",
+            rotation=angle_of(2, sat_w_g(2.0), 8, sat_w_g(8.0)), fontsize=8, color=C_INK,
+            ha="center", va="center")
+    for t in range(5, 31, 5):
+        x, y = skew_xy(t, sat_w_g(float(t)))
+        ax.text(x + 0.5, y - 0.6, f"{t}", fontsize=8, color=C_INK, ha="left", va="top", zorder=4)
+
+    # --- 相對濕度曲線 10%–90%（實線，標籤沿線旋轉）---
+    for level in range(10, 100, 10):
+        Ts, Ws = rh_curve(level)
+        if len(Ts) < 2:
+            continue
+        P(Ts, Ws, color=C_RH, linewidth=0.8, alpha=0.85, zorder=2)
+        # 標籤位置隨 RH 往左移，讓高 RH 的標籤也落在 W<30 的區域內
+        t_lab = 46.0 - level * 0.25
+        w_lab = HAPropsSI("W", "T", t_lab + 273.15, "P", P_ATM, "R", level / 100.0) * 1000.0
+        if w_lab < W_MAX - 1:
+            w2 = HAPropsSI("W", "T", t_lab + 274.15, "P", P_ATM, "R", level / 100.0) * 1000.0
+            ax.text(*skew_xy(t_lab, w_lab), f"{level}%", fontsize=7.5, color=C_RH,
+                    rotation=angle_of(t_lab, w_lab, t_lab + 1, w2), ha="center", va="bottom",
+                    zorder=4, bbox=dict(boxstyle="round,pad=0.05", facecolor="white",
+                                         edgecolor="none", alpha=0.8))
+
+    # --- 等比容線 0.78–0.94（每 0.01 一條、每 0.02 標數字）---
+    if show_v:
+        for k in range(78, 95):
+            vv = k / 100.0
+            Ts = np.arange(T_MIN, T_MAX + 0.01, 0.25)
+            Ws = w_for_v(Ts, vv)
+            mask = (Ws >= 0) & (Ws <= W_MAX) & (Ws <= sat_w_g_vec(Ts))
+            if mask.sum() < 2:
+                continue
+            P(Ts[mask], Ws[mask], color=C_V, linewidth=0.7, alpha=0.75, zorder=1)
+            if k % 2 == 0:
+                # 比容線隨溫度上升而 W 下降，最後一點才是貼近底邊（W≈0）那端
+                t0 = Ts[mask][-1]
+                if w_for_v(t0, vv) < 1.0:
+                    t1 = t0 + 0.05
+                    ax.text(*skew_xy(t0 - 0.9, 1.6), f"{vv:.2f}", fontsize=7, color=C_V,
+                            rotation=angle_of(t0, w_for_v(t0, vv), t1, w_for_v(t1, vv)),
+                            ha="center", va="center", zorder=4)
+        ax.text(*skew_xy(47.0, 0.6), "比容 m³/kg 乾空氣", fontsize=7.5, color=C_V,
+                ha="right", va="bottom")
+
+    # --- 等濕球溫度線（每 1°C，虛線）---
+    if show_wb:
+        for wbv in range(0, 33):
+            Ts = np.linspace(wbv, T_MAX, 50)
+            Ws = np.array([w_for_wb(t, wbv) for t in Ts])
+            mask = (Ws >= 0) & (Ws <= W_MAX)
+            if mask.sum() < 2:
+                continue
+            P(Ts[mask], Ws[mask], color=C_WB, linewidth=0.6, linestyle=(0, (4, 3)),
+              alpha=0.8, zorder=1)
+
+    # --- 等焓線（每 5 kJ/kg 穿過全圖）＋飽和曲線外側的焓值刻度尺 ---
+    if show_h:
+        # 刻度尺外推長度：以畫面像素計，避免受 x/y 比例影響
+        L_PX = 26.0
+        scale_pts = []
+        for hv in range(10, 126):
+            t_s = sat_T_for_h(float(hv))
+            on_sat = sat_w_g(round(t_s, 2)) <= W_MAX
+            t1 = t_s if on_sat else (hv - 2.501 * W_MAX) / (1.006 + 0.001805 * W_MAX)
+            w1 = w_for_h(t1, hv)
+            if hv % 5 == 0:
+                t_end = min(T_MAX, hv / 1.006)
+                P([t1, t_end], [w1, max(0.0, w_for_h(t_end, hv))], color=C_H,
+                  linewidth=0.9 if hv % 10 == 0 else 0.6, alpha=0.8, zorder=1)
+            if on_sat and hv <= 108:
+                # 沿等焓線往飽和區外延伸（畫面座標計算）
+                p1 = ax.transData.transform(np.column_stack(skew_xy(t1, w1)))[0]
+                p2 = ax.transData.transform(np.column_stack(skew_xy(t1 - 1.0, w_for_h(t1 - 1.0, hv))))[0]
+                d = (p2 - p1) / np.hypot(*(p2 - p1))
+                start = 0.0 if hv % 5 == 0 else L_PX - 5.0
+                inv = ax.transData.inverted()
+                a = inv.transform(p1 + d * start)
+                b = inv.transform(p1 + d * L_PX)
+                ax.plot([a[0], b[0]], [a[1], b[1]], color=C_H, linewidth=0.6,
+                        clip_on=False, zorder=2)
+                scale_pts.append(b)
+                if hv % 10 == 0:
+                    c = inv.transform(p1 + d * (L_PX + 12))
+                    ax.text(c[0], c[1], f"{hv}", fontsize=8, color=C_H, fontweight="bold",
+                            ha="center", va="center", clip_on=False)
+        if scale_pts:
+            sp_arr = np.array(scale_pts)
+            ax.plot(sp_arr[:, 0], sp_arr[:, 1], color=C_H, linewidth=1.1, clip_on=False, zorder=2)
+            mid = len(sp_arr) // 2
+            pa = ax.transData.transform(sp_arr[mid - 3])
+            pb = ax.transData.transform(sp_arr[mid + 3])
+            rot = np.degrees(np.arctan2(pb[1] - pa[1], pb[0] - pa[0]))
+            off = ax.transData.inverted().transform(
+                ax.transData.transform(sp_arr[mid]) + np.array([-30.0, 30.0]))
+            ax.text(off[0], off[1], "焓 h, kJ/kg 乾空氣", fontsize=9, color=C_H,
+                    rotation=rot, ha="center", va="center", clip_on=False)
+
+    # --- 座標刻度：乾球在底邊、濕度比在右邊（同 ASHRAE）---
+    for t in range(0, 51, 5):
+        ax.text(t, -0.55, f"{t}", fontsize=9, ha="center", va="top", clip_on=False)
+    for wv in range(0, 31, 2):
+        x, _ = skew_xy(50.0, float(wv))
+        ax.text(x + 0.6, wv, f"{wv}", fontsize=9, ha="left", va="center", clip_on=False)
+    ax.text(25, -2.0, "乾球溫度 Dry-Bulb Temperature, DB (°C)", fontsize=10,
+            fontweight="bold", ha="center", va="top", clip_on=False)
+    ax.text(skew_xy(50.0, 15.0)[0] + 3.2, 15.0, "濕度比 Humidity Ratio, W (g/kg 乾空氣)",
+            fontsize=10, fontweight="bold", rotation=90, ha="center", va="center", clip_on=False)
+    ax.text(-8.5, 29.5, "海平面　標準大氣壓 101.325 kPa\n乾球溫度 0–50 °C",
+            fontsize=8.5, color=C_INK, ha="left", va="top")
+
+    # --- 狀態點與查表輔助線（紅色疊加）---
+    w = state["W"]
+    wb = state["WB"]
+    h = state["H"]
+    Px, Py = skew_xy(db, w)
+    ax.plot(Px, Py, "o", color="#e74c3c", markersize=8, zorder=8, label="狀態點 P")
+    P([db, db], [0, w], color="red", linestyle="--", linewidth=1.5, zorder=7, label="① 乾球溫度 DB")
+    P([db, 50], [w, w], color="green", linestyle="--", linewidth=1.5, zorder=7, label="② 濕度比 W")
+    Ts_wb = np.linspace(wb, db, 20)
+    P(Ts_wb, [w_for_wb(t, wb) for t in Ts_wb], color="blue", linestyle="-.", linewidth=1.5,
+      zorder=7, label="③ 濕球溫度 WB")
+    # ④ 焓：沿通過 P 的等焓線延伸到刻度尺（用封閉式焓值，保證與等焓線平行）
+    h_p = float(h_closed(db, w))
+    t_s = sat_T_for_h(h_p)
+    p1 = ax.transData.transform(np.column_stack(skew_xy(t_s, w_for_h(t_s, h_p))))[0]
+    p2 = ax.transData.transform(np.column_stack(skew_xy(t_s - 1.0, w_for_h(t_s - 1.0, h_p))))[0]
+    d = (p2 - p1) / np.hypot(*(p2 - p1))
+    end = ax.transData.inverted().transform(p1 + d * 26.0)
+    ax.plot([Px, end[0]], [Py, end[1]], color="#e67e22", linestyle=":", linewidth=1.8,
+            zorder=7, clip_on=False, label="④ 焓值 h")
+
+    ax.annotate(
+        f" P ({db:.1f}°C, {rh:.0f}%)\n W={w:.2f} g/kg\n h={h:.1f} kJ/kg",
+        xy=(Px, Py), xytext=(min(Px + 4, 38), max(Py - 7, 2)),
+        bbox=dict(boxstyle="round,pad=0.4", facecolor="#fff9c4", alpha=0.95),
+        arrowprops=dict(arrowstyle="->"), fontsize=9, zorder=9,
+    )
+    ax.set_title("空氣線圖（ASHRAE 版面・斜座標・完整版）", fontsize=13, fontweight="bold", pad=10)
+    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 0.42), fontsize=8, framealpha=0.95)
+    return fig
+
+
+# ============================================================
 # UI
 # ============================================================
 with st.sidebar:
@@ -244,9 +476,13 @@ with st.sidebar:
 
     st.markdown("---")
     st.header("圖表顯示設定")
-    show_h = st.checkbox("顯示等焓線 (h)", value=True)
-    show_v = st.checkbox("顯示等比容線 (v)", value=False)
-    show_wb = st.checkbox("顯示等濕球溫度線 (WB)", value=False)
+    chart_mode = st.radio("圖表版本", ["簡明版", "完整版（ASHRAE）"], index=0,
+                          help="完整版：ASHRAE 版面、斜座標、焓值刻度尺，線密度同原圖")
+    is_full = chart_mode != "簡明版"
+    # 勾選框依版本分開記憶（key 不同）：完整版預設全開，才有原圖的完整樣貌
+    show_h = st.checkbox("顯示等焓線 (h)", value=True, key=f"show_h_{is_full}")
+    show_v = st.checkbox("顯示等比容線 (v)", value=is_full, key=f"show_v_{is_full}")
+    show_wb = st.checkbox("顯示等濕球溫度線 (WB)", value=is_full, key=f"show_wb_{is_full}")
 
     st.markdown("---")
     st.caption("標準大氣壓 P = 101.325 kPa")
@@ -258,7 +494,10 @@ state = calc_state(db, rh)
 col_chart, col_info = st.columns([1.55, 1])
 
 with col_chart:
-    fig = draw_chart(db, rh, state, show_h=show_h, show_v=show_v, show_wb=show_wb)
+    if is_full:
+        fig = draw_chart_full(db, rh, state, show_h=show_h, show_v=show_v, show_wb=show_wb)
+    else:
+        fig = draw_chart(db, rh, state, show_h=show_h, show_v=show_v, show_wb=show_wb)
     st.pyplot(fig, width="stretch")
 
 with col_info:
