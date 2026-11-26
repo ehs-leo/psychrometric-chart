@@ -461,7 +461,7 @@ def draw_chart_full(db, rh, state, show_h=True, show_v=True, show_wb=True):
         bbox=dict(boxstyle="round,pad=0.4", facecolor="#fff9c4", alpha=0.95),
         arrowprops=dict(arrowstyle="->"), fontsize=9, zorder=9,
     )
-    ax.set_title("空氣線圖（ASHRAE 版面・斜座標・完整版）", fontsize=13, fontweight="bold", pad=10)
+    ax.set_title("空氣線圖（斜座標・完整版）", fontsize=13, fontweight="bold", pad=10)
     ax.legend(loc="lower left", bbox_to_anchor=(0.0, 0.42), fontsize=8, framealpha=0.95)
     return fig
 
@@ -476,8 +476,8 @@ with st.sidebar:
 
     st.markdown("---")
     st.header("圖表顯示設定")
-    chart_mode = st.radio("圖表版本", ["簡明版", "完整版（ASHRAE）"], index=0,
-                          help="完整版：ASHRAE 版面、斜座標、焓值刻度尺，線密度同原圖")
+    chart_mode = st.radio("圖表版本", ["簡明版", "完整版"], index=0,
+                          help="完整版：斜座標、焓值刻度尺，線密度同原圖")
     is_full = chart_mode != "簡明版"
     # 勾選框依版本分開記憶（key 不同）：完整版預設全開，才有原圖的完整樣貌
     show_h = st.checkbox("顯示等焓線 (h)", value=True, key=f"show_h_{is_full}")
