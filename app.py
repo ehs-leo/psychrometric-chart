@@ -49,9 +49,10 @@ def calc_state(db_c: float, rh_pct: float):
     return dict(W=W, WB=WB, H=H, V=V, DP=DP)
 
 
-# 第二個已知參數的選項：顯示名稱 → (CoolProp 代號, 單位, 下限, 上限, 預設值, 步進, 顯示格式)
-# 預設值取 DB=25°C、RH≈50% 附近，切換參數時狀態點不會跳太遠
-SECOND_PARAMS = {
+# 可選的已知條件：顯示名稱 → (代號, 單位, 下限, 上限, 預設值, 步進, 顯示格式)
+# 預設值取 DB=25°C、RH≈50% 附近，切換條件時狀態點不會跳太遠
+PARAMS = {
+    "乾球溫度 DB": ("T", "°C", 0.0, 50.0, 25.0, 0.5, "%.2f"),
     "相對濕度 RH": ("R", "%", 0.0, 100.0, 50.0, 1.0, "%.2f"),
     "濕球溫度 WB": ("B", "°C", 0.0, 50.0, 18.0, 0.5, "%.2f"),
     "焓值 h": ("H", "kJ/kg", 0.0, 150.0, 50.0, 1.0, "%.2f"),
@@ -64,7 +65,7 @@ def solve_rh(db_c: float, param: str, value: float):
     """由「乾球溫度＋第二參數」反算相對濕度 RH(%)。
     之後一律用 (DB, RH) 走原本的 calc_state 與繪圖，既有流程完全不用改。
     回傳 (rh, 錯誤訊息)；輸入不合理時 rh=None，由介面顯示提示。"""
-    code = SECOND_PARAMS[param][0]
+    code = PARAMS[param][0]
     if code == "R":
         return value, None
     T = db_c + 273.15
@@ -80,7 +81,7 @@ def solve_rh(db_c: float, param: str, value: float):
     x = to_si(value)
     if x < lo - 1e-9 or x > hi + 1e-9:
         f = (lambda v: v - 273.15) if code == "B" else (lambda v: v / unit_scale)
-        unit = SECOND_PARAMS[param][1]
+        unit = PARAMS[param][1]
         # 下限無條件進位、上限無條件捨去，照提示範圍輸入一定落在有效區間內
         nd = 4 if code == "V" else 2
         lo_s = math.ceil(f(lo) * 10 ** nd) / 10 ** nd
@@ -101,6 +102,75 @@ def solve_rh(db_c: float, param: str, value: float):
     except Exception as e:  # 極端邊界仍可能失敗，不讓整個頁面當掉
         return None, f"無法由此組合計算狀態（{e}）。"
     return (r_lo + r_hi) / 2.0 * 100.0, None
+
+
+# 濕球線與等焓線幾乎平行，交點對輸入極度敏感，無法可靠定位，直接擋下
+BLOCKED_PAIRS = [{"濕球溫度 WB", "焓值 h"}]
+
+
+def _prop_at(db_c: float, rh_pct: float, param: str) -> float:
+    """在 (DB, RH) 狀態下，取出某個條件的值（單位同介面）"""
+    code = PARAMS[param][0]
+    if code == "T":
+        return db_c
+    if code == "R":
+        return rh_pct
+    T, R = db_c + 273.15, rh_pct / 100.0
+    if code == "B":
+        return HAPropsSI("Twb", "T", T, "P", P_ATM, "R", R) - 273.15
+    if code == "H":
+        return HAPropsSI("H", "T", T, "P", P_ATM, "R", R) / 1000.0
+    return HAPropsSI("V", "T", T, "P", P_ATM, "R", R)
+
+
+@st.cache_data
+def solve_state(p1: str, v1: float, p2: str, v2: float):
+    """由任意兩個已知條件求 (DB, RH)。回傳 (db, rh, 錯誤訊息)。
+    有乾球：直接用 solve_rh 反算 RH。
+    沒有乾球：在 0–50°C 每 0.5°C 掃描，用條件 1 求出各溫度的 RH，
+    找條件 2 的誤差變號處再二分逼近；掃描法不需要事先知道函數是否單調。"""
+    if {p1, p2} in BLOCKED_PAIRS:
+        return None, None, ("濕球溫度＋焓值：兩組線幾乎平行，無法定位狀態點，請換一個條件。")
+    if PARAMS[p2][0] == "T":          # 讓乾球固定在第一位，後面只需處理一種情況
+        p1, v1, p2, v2 = p2, v2, p1, v1
+    if PARAMS[p1][0] == "T":
+        rh, err = solve_rh(v1, p2, v2)
+        return (v1 if rh is not None else None), rh, err
+
+    def f(db):
+        rh, err = solve_rh(db, p1, v1)
+        if rh is None:
+            return None, None
+        return _prop_at(db, rh, p2) - v2, rh
+
+    grid = np.arange(T_MIN, T_MAX + 0.001, 0.5)
+    prev = None
+    for db in grid:
+        val, rh = f(float(db))
+        if val is None:
+            prev = None
+            continue
+        if abs(val) < 1e-9:
+            return float(db), rh, None
+        if prev is not None and (prev[1] < 0) != (val < 0):
+            lo, hi, f_lo = prev[0], float(db), prev[1]
+            for _ in range(40):
+                mid = (lo + hi) / 2.0
+                fm, _ = f(mid)
+                if fm is None:
+                    break
+                if (fm < 0) == (f_lo < 0):
+                    lo, f_lo = mid, fm
+                else:
+                    hi = mid
+            db_s = (lo + hi) / 2.0
+            rh_s = solve_rh(db_s, p1, v1)[0]
+            if rh_s is not None:
+                return db_s, rh_s, None
+        prev = (float(db), val)
+    u1, u2 = PARAMS[p1][1], PARAMS[p2][1]
+    return None, None, (f"{p1} = {v1:g} {u1} 與 {p2} = {v2:g} {u2} 在乾球 0–50°C、"
+                        f"RH 0–100% 範圍內沒有交點，請調整數值。")
 
 
 @st.cache_data
@@ -526,13 +596,19 @@ def draw_chart_full(db, rh, state, show_h=True, show_v=True, show_wb=True):
 # ============================================================
 with st.sidebar:
     st.header("輸入參數")
-    param2 = st.radio("第二個已知參數", list(SECOND_PARAMS.keys()), index=0)
-    db = st.number_input("乾球溫度 DB (°C)", min_value=0.0, max_value=50.0, value=25.0, step=0.5)
-    _code, _unit, _lo, _hi, _def, _step, _fmt = SECOND_PARAMS[param2]
-    # 每個參數用不同 key，各自記住上次輸入的值
-    val2 = st.number_input(f"{param2} ({_unit})", min_value=_lo, max_value=_hi, value=_def,
-                           step=_step, format=_fmt, key=f"val2_{_code}")
-    rh, err2 = solve_rh(db, param2, val2)
+    names = list(PARAMS.keys())
+    p1 = st.selectbox("已知條件 1", names, index=0, key="p1")
+    c1, u1, lo1, hi1, d1, s1, f1 = PARAMS[p1]
+    # 數值框 key 依「位置＋參數」區分：各自記住上次輸入的值
+    v1 = st.number_input(f"{p1} ({u1})", min_value=lo1, max_value=hi1, value=d1,
+                         step=s1, format=f1, key=f"v1_{c1}")
+    names2 = [n for n in names if n != p1]          # 條件 2 不出現條件 1 已選的項目
+    default2 = "相對濕度 RH" if "相對濕度 RH" in names2 else names2[0]
+    p2 = st.selectbox("已知條件 2", names2, index=names2.index(default2), key=f"p2_{c1}")
+    c2, u2, lo2, hi2, d2, s2, f2 = PARAMS[p2]
+    v2 = st.number_input(f"{p2} ({u2})", min_value=lo2, max_value=hi2, value=d2,
+                         step=s2, format=f2, key=f"v2_{c2}")
+    db, rh, err2 = solve_state(p1, v1, p2, v2)
     if err2:
         # 輸入不合理：顯示提示，圖表與結果保留上一個有效狀態點
         st.error(f"⚠️ {err2}\n\n圖表維持上一個有效的狀態點。")
@@ -573,28 +649,42 @@ with col_info:
     m2.metric("濕度比 W", f"{state['W']:.2f} g/kg")
     m1.metric("焓值 h", f"{state['H']:.2f} kJ/kg")
     m2.metric("比容 v", f"{state['V']:.4f} m³/kg")
-    if param2 != "相對濕度 RH":
-        m1.metric("露點溫度 DP", f"{state['DP']:.2f} °C")
-        m2.metric("相對濕度 RH", f"{rh:.2f} %")
+    given = {p1, p2}
+    extra = [("露點溫度 DP", f"{state['DP']:.2f} °C")]
+    if "相對濕度 RH" not in given:
+        extra.append(("相對濕度 RH", f"{rh:.2f} %"))
+    if "乾球溫度 DB" not in given:
+        extra.append(("乾球溫度 DB", f"{db:.2f} °C"))
+    if len(extra) == 1:            # 乾球＋相對濕度：與原本畫面相同
+        st.metric(*extra[0])
     else:
-        st.metric("露點溫度 DP", f"{state['DP']:.2f} °C")
+        for i, (lab, val) in enumerate(extra):
+            (m1 if i % 2 == 0 else m2).metric(lab, val)
 
     st.subheader("📝 一步步查表教學說明")
-    # 步驟一第 2 點依「第二個已知參數」改寫：說明要找哪一族線的交點
-    locate_line = {
-        "相對濕度 RH": f"找到與相對濕度 RH = {rh:.0f}% 弧線的交點 P。",
-        "濕球溫度 WB": (f"與濕球溫度 WB = {state['WB']:.1f}°C 斜線（由飽和曲線上 {state['WB']:.1f}°C 處往右下）"
-                      f"的交點即為 P（換算 RH ≈ {rh:.0f}%）。"),
-        "焓值 h": (f"與焓值 h = {state['H']:.1f} kJ/kg 斜線（由焓刻度尺往右下，與焓線平行）"
-                  f"的交點即為 P（換算 RH ≈ {rh:.0f}%）。"),
-        "比容 v": (f"與比容 v = {state['V']:.4f} m³/kg 陡斜線（在相鄰兩條比容線間內插）"
-                  f"的交點即為 P（換算 RH ≈ {rh:.0f}%）。"),
-    }[param2]
+    # 步驟一依使用者選的兩個條件，說明各自是哪一族線、交點即為 P
+    line_desc = {
+        "乾球溫度 DB": f"乾球溫度 DB = {db:.1f}°C 的垂直線（橫軸刻度）",
+        "相對濕度 RH": f"相對濕度 RH = {rh:.0f}% 弧線",
+        "濕球溫度 WB": f"濕球溫度 WB = {state['WB']:.1f}°C 斜線（由飽和曲線上 {state['WB']:.1f}°C 處往右下）",
+        "焓值 h": f"焓值 h = {state['H']:.1f} kJ/kg 斜線（由焓刻度尺往右下，與焓線平行）",
+        "比容 v": f"比容 v = {state['V']:.4f} m³/kg 陡斜線（在相鄰兩條比容線間內插）",
+    }
+    if given == {"乾球溫度 DB", "相對濕度 RH"}:
+        # 預設組合維持原本的說明文字
+        step1 = (f"1. 在橫軸找到乾球溫度 DB = {db:.1f}°C。\n"
+                 f"2. 沿垂直線向上延伸，找到與相對濕度 RH = {rh:.0f}% 弧線的交點 P。\n")
+    else:
+        conv = []
+        if "乾球溫度 DB" not in given:
+            conv.append(f"DB ≈ {db:.1f}°C")
+        if "相對濕度 RH" not in given:
+            conv.append(f"RH ≈ {rh:.0f}%")
+        step1 = (f"1. 找到{line_desc[p1]}。\n"
+                 f"2. 再找到{line_desc[p2]}，兩線交點即為 P（換算 {'、'.join(conv)}）。\n")
     steps_text = f"""
 **步驟一：定位狀態點**
-1. 在橫軸找到乾球溫度 DB = {db:.1f}°C。
-2. 沿垂直線向上延伸，{locate_line}
-3. 點 P 即為目前空氣狀態點。
+{step1}3. 點 P 即為目前空氣狀態點。
 
 **步驟二：讀取濕度比 W**
 - 從點 P 向右拉水平線至縱軸。
