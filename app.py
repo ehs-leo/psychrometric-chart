@@ -608,6 +608,14 @@ with st.sidebar:
     c2, u2, lo2, hi2, d2, s2, f2 = PARAMS[p2]
     v2 = st.number_input(f"{p2} ({u2})", min_value=lo2, max_value=hi2, value=d2,
                          step=s2, format=f2, key=f"v2_{c2}")
+    # 確認鍵：改輸入時圖表不動，按「確認」才把目前輸入套用到圖表與結果。
+    # 已套用的條件存在 session_state；首次開啟直接套用預設值（乾球 25°C＋RH 50%）
+    if "applied" not in st.session_state:
+        st.session_state["applied"] = (p1, v1, p2, v2)
+    if st.button("✔ 確認", type="primary", width="stretch"):
+        st.session_state["applied"] = (p1, v1, p2, v2)
+    # 之後的計算、結果與教學說明一律使用「已套用」的條件
+    p1, v1, p2, v2 = st.session_state["applied"]
     db, rh, err2 = solve_state(p1, v1, p2, v2)
     if err2:
         # 輸入不合理：顯示提示，圖表與結果保留上一個有效狀態點
