@@ -592,6 +592,245 @@ def draw_chart_full(db, rh, state, show_h=True, show_v=True, show_wb=True):
 
 
 # ============================================================
+# 圖解查表步驟（主圖下方可展開區塊）
+# 依使用者選的兩個條件自動產生步驟：條件 1 → 條件 2 → 交點 P
+# → 換算沒有輸入的 DB／RH → 其餘看文字教學。
+# 放大圖以 P 為中心；說明文字放在圖下方，不蓋住線條。
+# ============================================================
+ILL_COLOR = {
+    "乾球溫度 DB": "#E24B4A", "相對濕度 RH": "#BA7517", "濕球溫度 WB": "#185FA5",
+    "焓值 h": "#2E8B57", "比容 v": "#7F77DD", "P": "#E24B4A", "gray": "#5F5E5A",
+}
+
+
+def _sat_exact(T_c: float) -> float:
+    """飽和濕度比（精確溫度，不捨入；放大圖範圍小，捨入誤差會看得出來）"""
+    return HAPropsSI("W", "T", T_c + 273.15, "P", P_ATM, "R", 1.0) * 1000.0
+
+
+def _bisect(f, lo, hi, n=40):
+    """f(lo)、f(hi) 異號時二分求根"""
+    f_lo = f(lo)
+    for _ in range(n):
+        mid = (lo + hi) / 2.0
+        if (f(mid) < 0) == (f_lo < 0):
+            lo, f_lo = mid, f(mid)
+        else:
+            hi = mid
+    return (lo + hi) / 2.0
+
+
+def build_ill_steps(p1, p2, db, rh, state):
+    """產生圖解步驟清單：每步 = dict(text, layer, badge)。
+    layer 為畫圖用的代號，badge 為步驟編號圓圈放的位置 (T, W)。
+    畫線用的 WB、h、v 以「通過 P 的封閉式」反推，保證線一定穿過 P；
+    文字顯示的數值仍用 CoolProp 結果（與右側一致）。"""
+    W = state["W"]
+    g = {}
+    # 讓線穿過 P 的等效值
+    g["wb"] = _bisect(lambda b: w_for_wb(db, b) - W, -10.0, db)
+    g["h"] = 1.006 * db + W / 1000.0 * (2501.0 + 1.805 * db)
+    g["v"] = R_DA * (db + 273.15) * (1.0 + 1.6078 * W / 1000.0) / P_KPA
+    g["t_h"] = _bisect(lambda t: w_for_h(t, g["h"]) - _sat_exact(t), -10.0, 60.0)   # 焓線碰飽和曲線
+    g["t_v0"] = g["v"] * P_KPA / R_DA - 273.15                                       # 比容線碰底邊 W=0
+    g["t_vs"] = _bisect(lambda t: w_for_v(t, g["v"]) - _sat_exact(t), -10.0, 60.0)  # 比容線碰飽和曲線
+
+    WB, H, V = state["WB"], state["H"], state["V"]
+    sub = {
+        "乾球溫度 DB": [dict(text=f"在橫軸找到乾球溫度 DB = {db:.1f}°C，往上畫垂直線（紅色虛線）。",
+                         layer="DB", badge=(db, None))],
+        "相對濕度 RH": [dict(text=(f"找到相對濕度 RH = {rh:.0f}% 的弧線（褐色）。RH 弧線由左下往右上彎，"
+                               f"越靠近飽和曲線 RH 越大；介於兩條弧線之間要內插。"),
+                         layer="RH", badge=None)],
+        "濕球溫度 WB": [dict(text=(f"在飽和曲線上找到 {WB:.1f}°C。飽和曲線上 RH = 100%，濕球溫度等於乾球溫度，"
+                               f"所以每條濕球線都從飽和曲線上同溫度的位置出發。"),
+                         layer="WB0", badge=(g["wb"], _sat_exact(g["wb"]))),
+                    dict(text=f"沿藍色虛線（WB {WB:.1f}°C 等濕球線）往右下，線上每一點的濕球溫度都是 {WB:.1f}°C。",
+                         layer="WB", badge=None)],
+        "焓值 h": [dict(text=(f"在飽和曲線外側的焓刻度尺找到 h = {H:.1f} kJ/kg"
+                           f"（放大圖以這條焓線碰到飽和曲線的位置表示）。"),
+                    layer="H0", badge=(g["t_h"], _sat_exact(g["t_h"]))),
+                 dict(text=f"沿綠色斜線（等焓線，與刻度尺上的焓線平行）往右下，線上每一點的焓值都是 {H:.1f} kJ/kg。",
+                    layer="H", badge=None)],
+        "比容 v": [dict(text=(f"在圖下方找到比容 v = {V:.4f} m³/kg 的位置"
+                           f"（比容線每 0.01 一條，介於兩條之間要內插）。"),
+                    layer="V0", badge=(g["t_v0"], 0.0)),
+                 dict(text=f"沿紫色陡斜線往左上，線上每一點的比容都是 {V:.4f} m³/kg。",
+                    layer="V", badge=None)],
+    }
+    steps = []
+    for p in (p1, p2):
+        steps += sub[p]
+    steps.append(dict(text=f"兩條線的交點就是狀態點 P。", layer="P", badge=None))
+    given = {p1, p2}
+    if "乾球溫度 DB" not in given:
+        steps.append(dict(text=f"讀乾球溫度：從 P 往下對到橫軸，DB ≈ {db:.1f}°C。",
+                          layer="DBR", badge=None))
+    if "相對濕度 RH" not in given:
+        lo10 = int(rh // 10) * 10
+        if abs(rh - round(rh / 10) * 10) < 0.5:
+            where = f"P 落在 {round(rh / 10) * 10:.0f}% 弧線上"
+        else:
+            where = f"P 落在 {lo10}% 與 {lo10 + 10}% 弧線之間"
+        steps.append(dict(text=f"讀相對濕度：{where}，內插得 RH ≈ {rh:.0f}%。",
+                          layer="RHR", badge=None))
+    steps.append(dict(text="其餘數值（W、h、v、DP）照右側文字教學的步驟二～五讀取。",
+                      layer="END", badge=None))
+    return steps, g
+
+
+def draw_ill_fig(p1, p2, db, rh, state, steps, g, k):
+    """畫放大圖：顯示第 1～k 步的標示（累積），並在第 k 步位置畫編號圓圈"""
+    W = state["W"]
+    given = {p1, p2}
+    # --- 視窗範圍：P 與各條件起點都要看得到 ---
+    xs, ys = [db], [W]
+    if "濕球溫度 WB" in given:
+        xs.append(g["wb"]); ys.append(_sat_exact(g["wb"]))
+    if "焓值 h" in given:
+        xs.append(g["t_h"]); ys.append(_sat_exact(g["t_h"]))
+    if "比容 v" in given:
+        xs += [g["t_v0"], g["t_vs"]]; ys.append(_sat_exact(g["t_vs"]))
+    x0, x1 = max(T_MIN, min(xs) - 3.0), min(T_MAX, max(xs) + 6.0)
+    if x1 - x0 < 16:   # 至少 16°C 寬，避免畫面太擠
+        x1 = min(T_MAX, x0 + 16)
+        x0 = max(T_MIN, x1 - 16)
+    y1 = min(W_MAX, max(5.0, max(ys) * 1.25 + 1.0))
+
+    fig, ax = plt.subplots(figsize=(8, 4.6), dpi=110)
+    ax.set_xlim(x0, x1)
+    ax.set_ylim(0, y1)
+    ax.yaxis.tick_right()
+    ax.yaxis.set_label_position("right")
+    ax.set_xlabel("乾球溫度 DB (°C)")
+    ax.set_ylabel("濕度比 W (g/kg)")
+    ax.grid(True, color="#dddddd", linewidth=0.5)
+    for sp in ("top", "left"):
+        ax.spines[sp].set_visible(False)
+    Ts = np.linspace(x0, x1, 120)
+    sat = np.array([_sat_exact(t) for t in Ts])
+    # 飽和曲線左側塗白，讓背景線只出現在曲線右下
+    ax.fill_between(Ts, sat, y1 + 1, color="white", zorder=2)
+    # --- 背景線族（淡色）---
+    for lv in range(10, 100, 10):
+        rt, rw = rh_curve(float(lv))
+        ax.plot(rt, rw, color="#888780", linewidth=0.6, alpha=0.5, zorder=1)
+        t_lab = x1 - 0.8
+        w_lab = np.interp(t_lab, rt, rw) if len(rt) else 99
+        if w_lab < y1 * 0.95:
+            ax.text(t_lab, w_lab, f"{lv}%", fontsize=7, color="#888780", ha="right", va="bottom")
+    for b in range(int(x0) - 10, int(x1) + 1, 2):
+        tt = np.linspace(max(b, x0), x1, 40)
+        ww = np.array([w_for_wb(t, b) for t in tt])
+        m = (ww >= 0) & (ww <= y1)
+        ax.plot(tt[m], ww[m], color="#378ADD", linewidth=0.6, alpha=0.35, linestyle=(0, (4, 3)), zorder=1)
+    if "焓值 h" in given:
+        for hv in range(0, 130, 5):
+            ww = w_for_h(Ts, hv)
+            m = (ww >= 0) & (ww <= sat)
+            ax.plot(Ts[m], ww[m], color="#2E8B57", linewidth=0.6, alpha=0.35, zorder=1)
+    if "比容 v" in given:
+        for kv in range(75, 97):
+            ww = w_for_v(Ts, kv / 100.0)
+            m = (ww >= 0) & (ww <= sat)
+            ax.plot(Ts[m], ww[m], color="#7F77DD", linewidth=0.6, alpha=0.4, zorder=1)
+    ax.plot(Ts, sat, color="#222222", linewidth=2.4, zorder=3)
+    for t in range(int(np.ceil(x0)), int(x1) + 1):
+        # 太靠左邊界的刻度會跑出圖外，略過
+        if t % 5 == 0 and _sat_exact(t) < y1 * 0.97 and t - x0 > 1.0:
+            ax.text(t - 0.3, _sat_exact(t) + 0.2, f"{t}", fontsize=8, color="#444444", ha="right", zorder=4)
+
+    # --- 各步驟標示（累積畫到第 k 步）---
+    def badge(n, T, Wv, color, dx=0.0, dy=0.0):
+        ax.text(T + dx, Wv + dy, str(n), fontsize=10, color="white", fontweight="bold", ha="center",
+                va="center", zorder=10,
+                bbox=dict(boxstyle="circle,pad=0.3", facecolor=color, edgecolor="none"))
+
+    dxu = (x1 - x0) / 30.0   # 編號圓圈偏移量，隨視窗大小調整
+    dyu = y1 / 18.0
+    for i, st_ in enumerate(steps[:k]):
+        lay, n, cur = st_["layer"], i + 1, (i == k - 1)
+        if lay == "DB":
+            ax.plot([db, db], [0, _sat_exact(db)], color=ILL_COLOR["乾球溫度 DB"], linestyle="--",
+                    linewidth=2, zorder=5)
+            pos, col, off = (db, y1 * 0.06), ILL_COLOR["乾球溫度 DB"], (dxu * 1.2, 0)
+        elif lay == "RH":
+            rt, rw = rh_curve(float(rh))
+            ax.plot(rt, rw, color=ILL_COLOR["相對濕度 RH"], linewidth=2.2, zorder=5)
+            t_b = x0 + (x1 - x0) * 0.25
+            t_l = x0 + (x1 - x0) * 0.85
+            ax.text(t_l, float(np.interp(t_l, rt, rw)) + dyu * 0.3, f"RH {rh:.0f}%", fontsize=9,
+                    color=ILL_COLOR["相對濕度 RH"], fontweight="bold", ha="center", zorder=7)
+            pos, col, off = (t_b, float(np.interp(t_b, rt, rw))), ILL_COLOR["相對濕度 RH"], (0, dyu)
+        elif lay == "WB0":
+            ax.plot(g["wb"], _sat_exact(g["wb"]), "o", markersize=11, markerfacecolor="none",
+                    markeredgecolor=ILL_COLOR["濕球溫度 WB"], markeredgewidth=2, zorder=6)
+            ax.text(g["wb"] + dxu * 0.6, _sat_exact(g["wb"]) + dyu * 0.3, f"{state['WB']:.1f}°C", fontsize=9,
+                    color=ILL_COLOR["濕球溫度 WB"], fontweight="bold", zorder=7)
+            pos, col, off = (g["wb"], _sat_exact(g["wb"])), ILL_COLOR["濕球溫度 WB"], (-dxu * 1.3, dyu * 0.4)
+        elif lay == "WB":
+            tt = np.linspace(g["wb"], x1, 60)
+            ww = np.array([w_for_wb(t, g["wb"]) for t in tt])
+            m = ww >= 0
+            ax.plot(tt[m], ww[m], color=ILL_COLOR["濕球溫度 WB"], linewidth=2.8, linestyle=(0, (7, 4)), zorder=5)
+            t_b = g["wb"] + (min(x1, tt[m][-1]) - g["wb"]) * 0.75
+            pos, col, off = (t_b, w_for_wb(t_b, g["wb"])), ILL_COLOR["濕球溫度 WB"], (0, dyu)
+        elif lay == "H0":
+            ax.plot(g["t_h"], _sat_exact(g["t_h"]), "o", markersize=11, markerfacecolor="none",
+                    markeredgecolor=ILL_COLOR["焓值 h"], markeredgewidth=2, zorder=6)
+            ax.text(g["t_h"] + dxu * 0.6, _sat_exact(g["t_h"]) + dyu * 0.3, f"h {state['H']:.1f}", fontsize=9,
+                    color=ILL_COLOR["焓值 h"], fontweight="bold", zorder=7)
+            pos, col, off = (g["t_h"], _sat_exact(g["t_h"])), ILL_COLOR["焓值 h"], (-dxu * 1.3, dyu * 0.4)
+        elif lay == "H":
+            tt = np.linspace(g["t_h"], x1, 60)
+            ww = w_for_h(tt, g["h"])
+            m = ww >= 0
+            ax.plot(tt[m], ww[m], color=ILL_COLOR["焓值 h"], linewidth=2.8, zorder=5)
+            t_b = g["t_h"] + (min(x1, tt[m][-1]) - g["t_h"]) * 0.75
+            pos, col, off = (t_b, float(w_for_h(t_b, g["h"]))), ILL_COLOR["焓值 h"], (0, dyu)
+        elif lay == "V0":
+            ax.plot(g["t_v0"], 0, "o", markersize=11, markerfacecolor="none", clip_on=False,
+                    markeredgecolor=ILL_COLOR["比容 v"], markeredgewidth=2, zorder=6)
+            ax.text(g["t_v0"] - dxu * 0.5, dyu * 0.5, f"v {state['V']:.4f}", fontsize=9, ha="right",
+                    color=ILL_COLOR["比容 v"], fontweight="bold", zorder=7)
+            pos, col, off = (g["t_v0"], 0.0), ILL_COLOR["比容 v"], (dxu * 1.3, dyu * 0.8)
+        elif lay == "V":
+            tt = np.linspace(g["t_vs"], g["t_v0"], 60)
+            ww = w_for_v(tt, g["v"])
+            ax.plot(tt, ww, color=ILL_COLOR["比容 v"], linewidth=2.8, zorder=5)
+            t_b = g["t_vs"] + (g["t_v0"] - g["t_vs"]) * 0.35
+            pos, col, off = (t_b, float(w_for_v(t_b, g["v"]))), ILL_COLOR["比容 v"], (dxu * 1.3, 0)
+        elif lay == "P":
+            ax.plot(db, W, "o", color=ILL_COLOR["P"], markersize=10, zorder=8)
+            ax.text(db + dxu * 0.6, W - dyu * 0.6, "P", fontsize=13, fontweight="bold",
+                    color="#A32D2D", zorder=8)
+            pos, col, off = (db, W), ILL_COLOR["P"], (dxu * 1.6, dyu * 0.9)
+        elif lay == "DBR":
+            ax.plot([db, db], [0, W], color=ILL_COLOR["gray"], linestyle=":", linewidth=1.8, zorder=5)
+            ax.text(db, y1 * 0.02, f"{db:.1f}", fontsize=9, color="#A32D2D", ha="center", va="bottom",
+                    fontweight="bold", zorder=7, bbox=dict(facecolor="white", edgecolor="none", pad=1))
+            pos, col, off = (db, W * 0.5), ILL_COLOR["gray"], (dxu * 1.2, 0)
+        elif lay == "RHR":
+            lo10 = int(rh // 10) * 10
+            for lv in sorted({lo10, min(lo10 + 10, 100)}):
+                rt, rw = rh_curve(float(lv))
+                ax.plot(rt, rw, color=ILL_COLOR["相對濕度 RH"], linewidth=1.6, zorder=5)
+                t_l = x0 + (x1 - x0) * 0.12
+                w_l = float(np.interp(t_l, rt, rw))
+                if w_l < y1 * 0.95:
+                    ax.text(t_l, w_l + dyu * 0.25, f"{lv}%", fontsize=9, color=ILL_COLOR["相對濕度 RH"],
+                            fontweight="bold", zorder=7)
+            pos, col, off = (db, W), ILL_COLOR["相對濕度 RH"], (-dxu * 1.6, dyu * 0.9)
+        else:   # END：不加標示
+            continue
+        if cur:
+            badge(n, pos[0] if pos[1] is not None else db, pos[1], col, *off)
+    ax.set_title(f"放大圖：{p1} ＋ {p2}", fontsize=11)
+    fig.tight_layout()
+    return fig
+
+
+# ============================================================
 # UI
 # ============================================================
 with st.sidebar:
@@ -649,6 +888,29 @@ with col_chart:
     else:
         fig = draw_chart(db, rh, state, show_h=show_h, show_v=show_v, show_wb=show_wb)
     st.pyplot(fig, width="stretch")
+
+    # 圖解查表步驟：預設收合；條件改變（按確認）後回到第 1 步
+    with st.expander(f"🔍 圖解查表步驟（{p1}＋{p2}）", expanded=False):
+        if err2:
+            st.info("目前輸入的條件無效，修正後按「確認」再看圖解。")
+        else:
+            ill_steps, ill_g = build_ill_steps(p1, p2, db, rh, state)
+            n_steps = len(ill_steps)
+            ill_key = (p1, v1, p2, v2)
+            if st.session_state.get("ill_key") != ill_key:
+                st.session_state["ill_key"] = ill_key
+                st.session_state["ill_k"] = 1
+
+            def _ill_move(d):
+                st.session_state["ill_k"] = min(max(st.session_state["ill_k"] + d, 1), n_steps)
+
+            b1, b2, b3 = st.columns([1, 1, 2])
+            b1.button("⬅ 上一步", on_click=_ill_move, args=(-1,), width="stretch", key="ill_prev")
+            b2.button("下一步 ➡", on_click=_ill_move, args=(1,), width="stretch", key="ill_next")
+            k = st.session_state["ill_k"]
+            b3.markdown(f"**第 {k} / {n_steps} 步**")
+            st.pyplot(draw_ill_fig(p1, p2, db, rh, state, ill_steps, ill_g, k), width="stretch")
+            st.info(f"{'①②③④⑤⑥⑦⑧'[k - 1]} {ill_steps[k - 1]['text']}")
 
 with col_info:
     st.subheader("📊 查表與計算結果")
