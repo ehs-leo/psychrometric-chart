@@ -672,7 +672,7 @@ def build_ill_steps(p1, p2, db, rh, state):
             where = f"P 落在 {round(rh / 10) * 10:.0f}% 弧線上"
         else:
             where = f"P 落在 {lo10}% 與 {lo10 + 10}% 弧線之間"
-        steps.append(dict(text=f"讀相對濕度：{where}，內插得 RH ≈ {rh:.0f}%。",
+        steps.append(dict(text=f"讀相對濕度：{where}，內插得 RH ≈ {rh:.0f}%（圖中褐色線）。",
                           layer="RHR", badge=None))
     steps.append(dict(text="其餘數值（W、h、v、DP）照右側文字教學的步驟二～五讀取。",
                       layer="END", badge=None))
@@ -695,7 +695,9 @@ def draw_ill_fig(p1, p2, db, rh, state, steps, g, k):
     if x1 - x0 < 16:   # 至少 16°C 寬，避免畫面太擠
         x1 = min(T_MAX, x0 + 16)
         x0 = max(T_MIN, x1 - 16)
-    y1 = min(W_MAX, max(5.0, max(ys) * 1.25 + 1.0))
+    # 上緣至少要包含「乾球垂直線碰到飽和曲線」的高度，乾球線與飽和曲線才不會被切掉
+    ys.append(_sat_exact(db))
+    y1 = min(W_MAX, max(5.0, max(ys) * 1.08 + 1.0))
 
     fig, ax = plt.subplots(figsize=(8, 4.6), dpi=110)
     ax.set_xlim(x0, x1)
@@ -705,8 +707,11 @@ def draw_ill_fig(p1, p2, db, rh, state, steps, g, k):
     ax.set_xlabel("乾球溫度 DB (°C)")
     ax.set_ylabel("濕度比 W (g/kg)")
     ax.grid(True, color="#dddddd", linewidth=0.5)
-    for sp in ("top", "left"):
-        ax.spines[sp].set_visible(False)
+    # 四邊加框：放大圖的線條在框線處截止，看起來是刻意的視窗邊界
+    for sp in ax.spines.values():
+        sp.set_visible(True)
+        sp.set_color("#888888")
+        sp.set_linewidth(0.8)
     Ts = np.linspace(x0, x1, 120)
     sat = np.array([_sat_exact(t) for t in Ts])
     # 飽和曲線左側塗白，讓背景線只出現在曲線右下
@@ -811,15 +816,14 @@ def draw_ill_fig(p1, p2, db, rh, state, steps, g, k):
                     fontweight="bold", zorder=7, bbox=dict(facecolor="white", edgecolor="none", pad=1))
             pos, col, off = (db, W * 0.5), ILL_COLOR["gray"], (dxu * 1.2, 0)
         elif lay == "RHR":
-            lo10 = int(rh // 10) * 10
-            for lv in sorted({lo10, min(lo10 + 10, 100)}):
-                rt, rw = rh_curve(float(lv))
-                ax.plot(rt, rw, color=ILL_COLOR["相對濕度 RH"], linewidth=1.6, zorder=5)
-                t_l = x0 + (x1 - x0) * 0.12
-                w_l = float(np.interp(t_l, rt, rw))
-                if w_l < y1 * 0.95:
-                    ax.text(t_l, w_l + dyu * 0.25, f"{lv}%", fontsize=9, color=ILL_COLOR["相對濕度 RH"],
-                            fontweight="bold", zorder=7)
+            # 只畫通過 P 的那一條 RH 弧線（不畫前後兩條 10% 弧線，避免混淆）
+            rt, rw = rh_curve(float(rh))
+            ax.plot(rt, rw, color=ILL_COLOR["相對濕度 RH"], linewidth=2.2, zorder=5)
+            t_l = x0 + (x1 - x0) * 0.12
+            w_l = float(np.interp(t_l, rt, rw))
+            if w_l < y1 * 0.95:
+                ax.text(t_l, w_l + dyu * 0.25, f"RH ≈ {rh:.0f}%", fontsize=9, color=ILL_COLOR["相對濕度 RH"],
+                        fontweight="bold", zorder=7)
             pos, col, off = (db, W), ILL_COLOR["相對濕度 RH"], (-dxu * 1.6, dyu * 0.9)
         else:   # END：不加標示
             continue
